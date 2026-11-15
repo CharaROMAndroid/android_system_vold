@@ -228,17 +228,19 @@ int SetQuotaInherit(const std::string& path) {
     return 0;
 }
 
-bool IsLegacyUserdata(const std::string& path) {
-    struct statfs s;
-    if (statfs(path.c_str(), &s) != 0) {
-        PLOG(WARNING) << "statfs failed for " << path;
-        return false;
-    }
-    return (s.f_type == EXT4_SUPER_MAGIC);
-}
-
 int SetQuotaProjectId(const std::string& path, long projectId) {
     struct fsxattr fsx;
+
+    const auto projectIdsUnsupported = [&path] {
+        // Missing project IDs must not prevent app-directory setup. This only
+        // skips project accounting; ownership, modes and ACLs remain enforced.
+        static std::once_flag warned;
+        std::call_once(warned, [&path] {
+            LOG(WARNING) << "Project IDs unsupported on " << path
+                         << "; app directories will be set up without project accounting";
+        });
+        return 0;
+    };
 
     android::base::unique_fd fd(TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_CLOEXEC)));
     if (fd == -1) {
@@ -248,20 +250,22 @@ int SetQuotaProjectId(const std::string& path, long projectId) {
 
     int ret = ioctl(fd, FS_IOC_FSGETXATTR, &fsx);
     if (ret == -1) {
+        const int err = errno;
+        if (err == EOPNOTSUPP) return projectIdsUnsupported();
         PLOG(ERROR) << "Failed to get extended attributes for " << path << " to get project id.";
+        errno = err;
         return ret;
     }
 
     fsx.fsx_projid = projectId;
     ret = ioctl(fd, FS_IOC_FSSETXATTR, &fsx);
     if (ret == -1) {
-        int err = errno;
-        if (IsLegacyUserdata(path) && (err == EINVAL || err == ENOTTY || err == EOPNOTSUPP)) {
-            LOG(WARNING) << "Project quota not supported on " << path
-                         << " (errno=" << err << "), skipping for legacy userdata";
-            return 0; // swallow
-        }
+        const int err = errno;
+        // Do not infer support from the filesystem type, or hide permission,
+        // I/O, invalid-argument or unknown-ioctl failures.
+        if (err == EOPNOTSUPP) return projectIdsUnsupported();
         PLOG(ERROR) << "Failed to set project id on " << path;
+        errno = err;
         return ret;
     }
     return 0;
